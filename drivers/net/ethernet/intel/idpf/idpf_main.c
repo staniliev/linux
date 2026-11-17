@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Copyright (C) 2023 Intel Corporation */
 
+#include <linux/debugfs.h>
+
 #include "idpf.h"
 #include "idpf_devids.h"
 #include "idpf_devlink.h"
@@ -418,4 +420,36 @@ static struct pci_driver idpf_driver = {
 	.remove			= idpf_remove,
 	.shutdown		= idpf_shutdown,
 };
-module_pci_driver(idpf_driver);
+
+struct dentry *idpf_debugfs_root;
+
+/**
+ * idpf_module_init - Driver registration routine
+ *
+ * Return: 0 on success, negative error code on failure.
+ */
+static int __init idpf_module_init(void)
+{
+	int err;
+
+	/* Only the PSP counters are in debugfs */
+	if (IS_ENABLED(CONFIG_INET_PSP))
+		idpf_debugfs_root = debugfs_create_dir(KBUILD_MODNAME, NULL);
+
+	err = pci_register_driver(&idpf_driver);
+	if (err)
+		debugfs_remove_recursive(idpf_debugfs_root);
+
+	return err;
+}
+module_init(idpf_module_init);
+
+/**
+ * idpf_module_exit - Driver exit cleanup routine
+ */
+static void __exit idpf_module_exit(void)
+{
+	pci_unregister_driver(&idpf_driver);
+	debugfs_remove_recursive(idpf_debugfs_root);
+}
+module_exit(idpf_module_exit);

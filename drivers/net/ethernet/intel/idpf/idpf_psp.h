@@ -288,4 +288,6 @@ static inline bool idpf_psp_is_offload_rx(const struct sk_buff *skb)
 
 #endif /* CONFIG_INET_PSP */
 
+extern struct dentry *idpf_debugfs_root;
+
 #endif /* !_IDPF_PSP_H_ */
