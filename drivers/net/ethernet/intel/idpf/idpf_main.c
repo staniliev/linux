@@ -161,6 +161,12 @@ static void idpf_remove(struct pci_dev *pdev)
 			continue;
 		if (adapter->netdevs[i]->reg_state != NETREG_UNINITIALIZED)
 			unregister_netdev(adapter->netdevs[i]);
+		/* As in idpf_decfg_netdev(), for a netdev which outlived
+		 * vport 0: unregister the PSP device once its netdev is
+		 * unregistered, before the netdev is freed.
+		 */
+		if (!i)
+			idpf_psp_unregister(adapter);
 		free_netdev(adapter->netdevs[i]);
 		adapter->netdevs[i] = NULL;
 	}
@@ -215,6 +221,12 @@ static void idpf_shutdown(struct pci_dev *pdev)
 	 */
 	WRITE_ONCE(adapter->vc_xn_timeout_ms, IDPF_VC_XN_SHUTDOWN_TIMEOUT_MSEC);
 	idpf_vc_core_deinit(adapter);
+	/* The PSP device is unregistered with the netdev of vport 0, see
+	 * idpf_decfg_netdev(). A netdev which outlived its vport stays
+	 * registered on shutdown: unregister its PSP device here, once
+	 * the vports are released.
+	 */
+	idpf_psp_unregister(adapter);
 	idpf_deinit_dflt_mbx(adapter);
 
 	if (system_state == SYSTEM_POWER_OFF)

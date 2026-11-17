@@ -936,6 +936,13 @@ static void idpf_decfg_netdev(struct idpf_vport *vport)
 	if (test_and_clear_bit(IDPF_VPORT_REG_NETDEV,
 			       adapter->vport_config[idx]->flags)) {
 		unregister_netdev(vport->netdev);
+		/* The PSP device uses the first netdev, see idpf_psp_register().
+		 * PSP core deletes its TX keys without waiting for the TX
+		 * descriptors which may use them: unregister it once the
+		 * netdev is unregistered, when it can't be opened anymore.
+		 */
+		if (!idx)
+			idpf_psp_unregister(adapter);
 		free_netdev(vport->netdev);
 	}
 	vport->netdev = NULL;
@@ -1617,9 +1624,15 @@ void idpf_init_task(struct work_struct *work)
 		set_bit(IDPF_VPORT_REG_NETDEV, vport_config->flags);
 	}
 
-	/* Clear the reset and load bits as all vports are created */
-	clear_bit(IDPF_HR_RESET_IN_PROG, adapter->flags);
+	/* Clear the reset and load bits as all vports are created. The load
+	 * bit first, as on failure below: idpf_init_hard_reset() goes on once
+	 * the reset bit is clear, and the PSP work, which isn't queued again
+	 * when the load bit clears, does nothing while
+	 * idpf_is_reset_in_prog().
+	 */
 	clear_bit(IDPF_HR_DRV_LOAD, adapter->flags);
+	smp_mb__before_atomic();	/* see idpf_init_hard_reset() */
+	clear_bit(IDPF_HR_RESET_IN_PROG, adapter->flags);
 	/* Start the statistics task now */
 	queue_delayed_work(adapter->stats_wq, &adapter->stats_task,
 			   msecs_to_jiffies(10 * (pdev->devfn & 0x07)));
@@ -1643,6 +1656,7 @@ unwind_vports:
 		cancel_delayed_work_sync(&adapter->mbx_task);
 	}
 
+	smp_mb__before_atomic();	/* see idpf_init_hard_reset() */
 	clear_bit(IDPF_HR_RESET_IN_PROG, adapter->flags);
 }
 
@@ -1786,7 +1800,14 @@ static void idpf_init_hard_reset(struct idpf_adapter *adapter)
 	struct device *dev = &adapter->pdev->dev;
 	int err;
 
+	/* The PSP state doesn't survive a hard reset: unregister the PSP
+	 * device, which deletes the TX keys of all the associations, and
+	 * register it again once the reset completed, see below. PSP core
+	 * deletes the TX keys right away: unregister it once the netdevs are
+	 * closed, when no TX descriptor can use them anymore.
+	 */
 	idpf_detach_and_close(adapter);
+	idpf_psp_unregister(adapter);
 	mutex_lock(&adapter->vport_ctrl_lock);
 
 	dev_info(dev, "Device HW Reset initiated\n");
@@ -1841,6 +1862,8 @@ static void idpf_init_hard_reset(struct idpf_adapter *adapter)
 	 */
 	while (test_bit(IDPF_HR_RESET_IN_PROG, adapter->flags))
 		msleep(100);
+	/* See the registered netdevs, e.g. in idpf_psp_register() */
+	smp_rmb();
 
 unlock_mutex:
 	mutex_unlock(&adapter->vport_ctrl_lock);
@@ -1851,6 +1874,12 @@ unlock_mutex:
 	 */
 	if (!err) {
 		idpf_attach_and_open(adapter);
+		/* Register the PSP device on load, and again after a hard
+		 * reset. It is only registered here, in the virtchnl event
+		 * task: idpf_remove() and idpf_shutdown() cancel the task
+		 * before they unregister it.
+		 */
+		idpf_psp_register(adapter);
 		idpf_idc_init(adapter);
 	}
 }

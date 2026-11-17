@@ -1451,6 +1451,10 @@ static struct psp_dev_ops idpf_psp_ops = {
  * and the netdev is registered.
  * Only the splitq TX path encrypts PSP packets: the PSP device is only
  * registered if vport 0 uses the splitq queue model.
+ * The driver installs TX keys in the SADB: PSP core requires the netdev to be
+ * "ops locked", see idpf_cfg_netdev(), and psp_dev_create() to be called
+ * without the netdev instance lock.
+ * Called from the virtchnl event task, see idpf_init_hard_reset().
  */
 void idpf_psp_register(struct idpf_adapter *adapter)
 {
@@ -1499,7 +1503,16 @@ void idpf_psp_register(struct idpf_adapter *adapter)
  * @adapter: private data struct
  *
  * The PSP core deletes the TX keys of all the associations, see
- * idpf_psp_tx_key_del().
+ * idpf_psp_tx_key_del(), without waiting for the TX descriptors that may use
+ * them: called once the netdev of the PSP device is closed, on a hard reset,
+ * or unregistered, before it is freed, and without the netdev instance lock.
+ *
+ * Also called before the mailbox is torn down, on a hard reset: the PSP core
+ * only calls the PSP device ops while the PSP device is registered and with
+ * the PSP device lock held, which psp_dev_unregister() takes, so it waits for
+ * an op in progress and no op runs afterwards. This is also why the ops don't
+ * check idpf_is_psp_ena(): the PSP device is only registered once PSP was
+ * negotiated, and unregistered before the next negotiation.
  */
 void idpf_psp_unregister(struct idpf_adapter *adapter)
 {
