@@ -190,9 +190,11 @@ static int idpf_psp_negotiate_caps(struct idpf_adapter *adapter)
  *
  * Called on each core init, including after a hard reset: PSP offload is
  * negotiated again, the CP may grant different capabilities. PSP offload uses
- * the virtchnl2 crypto offload API: if VIRTCHNL2_CAP_CRYPTO was not granted or
- * the negotiation fails, PSP stays disabled for the adapter instead of failing
- * the core init, see idpf_is_psp_ena().
+ * the virtchnl2 crypto offload API: if VIRTCHNL2_CAP_CRYPTO was not granted,
+ * the negotiation fails or the CP didn't report the PSP RX ptype, PSP stays
+ * disabled for the adapter instead of failing the core init, see
+ * idpf_is_psp_ena(). The RX ptypes are queried before, see
+ * idpf_psp_set_rx_ptype().
  */
 void idpf_psp_init(struct idpf_adapter *adapter)
 {
@@ -211,6 +213,12 @@ void idpf_psp_init(struct idpf_adapter *adapter)
 	if (err) {
 		dev_warn(dev, "PSP disabled, capability negotiation failed: %d\n",
 			 err);
+		return;
+	}
+
+	/* The decrypted packets would otherwise reach the stack as plain UDP */
+	if (psp->rx_ptype == IDPF_INVALID_PTYPE_ID) {
+		dev_warn(dev, "PSP disabled, PSP RX ptype not reported by CP\n");
 		return;
 	}
 
@@ -254,6 +262,8 @@ void idpf_psp_init(struct idpf_adapter *adapter)
 	 */
 	psp->generation = 0;
 	psp->cp_gen_valid = false;
+	psp->rx_gen[0].gen = IDPF_PSP_GEN_UNKNOWN;
+	psp->rx_gen[1].gen = IDPF_PSP_GEN_UNKNOWN;
 
 	/* Nor does it report the last statistics of the previous one */
 	memset(&psp->stats, 0, sizeof(psp->stats));
@@ -267,6 +277,7 @@ void idpf_psp_init(struct idpf_adapter *adapter)
 	atomic_set(&psp->insert_late, 0);
 	atomic_set(&psp->keys_refused, 0);
 	atomic_set(&psp->tx_drops, 0);
+	atomic_set(&psp->rx_drops, 0);
 
 	WRITE_ONCE(psp->enabled, true);
 }
@@ -1164,6 +1175,7 @@ bool idpf_psp_tx_encap(struct idpf_tx_queue *tx_q, struct sk_buff *skb,
  * enable or disable the PSP RX processing: the HW decrypts the PSP packets
  * whatever the configuration, so the RX datapath must drop them while no PSP
  * version is enabled, instead of delivering them as plain UDP.
+ * See idpf_psp_rx_process_skb().
  *
  * Return: 0.
  */
@@ -1192,12 +1204,19 @@ static int idpf_psp_set_config(struct psp_dev *psd, struct psp_dev_config *conf,
  * only compares generations, and a multiple of the 7 bit range of the PSP
  * device generation must not look like no rotation.
  *
+ * The CP then holds the master keys @cp_gen and @cp_gen - 1. The entry of an
+ * older master key in rx_gen is invalidated: its associations must not match
+ * the packets of its key phase, which a newer master key decrypts now, see
+ * idpf_psp_rx_process_skb().
+ *
  * Return: true if the PSP device generation advanced.
  */
 static bool idpf_psp_gen_sync(struct idpf_adapter *adapter,
 			      struct psp_dev *psd, u32 cp_gen)
 {
 	struct idpf_adapter_psp *psp = &adapter->psp;
+	struct idpf_psp_rx_gen *rx_gen;
+	u32 i;
 
 	lockdep_assert_held(&psd->lock);
 
@@ -1214,6 +1233,13 @@ static bool idpf_psp_gen_sync(struct idpf_adapter *adapter,
 	psp->cp_gen = cp_gen;
 	psp->generation = (psp->generation + 1) & PSP_GEN_VALID_MASK;
 	psd->generation = psp->generation;
+
+	for (i = 0; i < ARRAY_SIZE(psp->rx_gen); i++) {
+		rx_gen = &psp->rx_gen[i];
+		if (rx_gen->gen != IDPF_PSP_GEN_UNKNOWN &&
+		    cp_gen - rx_gen->cp_gen > 1)
+			WRITE_ONCE(rx_gen->gen, IDPF_PSP_GEN_UNKNOWN);
+	}
 
 	return true;
 }
@@ -1242,8 +1268,10 @@ static int idpf_psp_rx_spi_alloc(struct psp_dev *psd, u32 version,
 				 struct netlink_ext_ack *extack)
 {
 	struct idpf_adapter *adapter = idpf_netdev_to_adapter(psd->main_netdev);
+	struct idpf_psp_rx_gen *rx_gen;
 	struct idpf_psp_rx_key rx_key;
 	u8 gen = psd->generation;
+	bool phase;
 	int err;
 
 	/* Only version 0 keys are allocated, see idpf_psp_register() */
@@ -1263,6 +1291,23 @@ static int idpf_psp_rx_spi_alloc(struct psp_dev *psd, u32 version,
 		memzero_explicit(&rx_key, sizeof(rx_key));
 		NL_SET_ERR_MSG_MOD(extack, "PSP RX key of a stale master key");
 		return -EIO;
+	}
+
+	/* The key phase bit of an SPI selects one of the two master keys of
+	 * the CP, a rotation replaces the older one. Record the generation of
+	 * the associations of the master key: the RX path reports it for the
+	 * packets of the key phase, see idpf_psp_rx_process_skb(). Before the
+	 * check below: the associations of the master key that it replaced
+	 * stop matching even if the allocation isn't tried again. The entry of
+	 * the other key phase was invalidated by idpf_psp_gen_sync() if its
+	 * master key was replaced as well.
+	 */
+	phase = !!(rx_key.spi & cpu_to_be32(PSP_SPI_KEY_PHASE));
+	rx_gen = &adapter->psp.rx_gen[phase];
+	if (rx_gen->gen == IDPF_PSP_GEN_UNKNOWN ||
+	    rx_gen->cp_gen != rx_key.generation) {
+		rx_gen->cp_gen = rx_key.generation;
+		WRITE_ONCE(rx_gen->gen, psd->generation);
 	}
 
 	if (psd->generation != gen) {
@@ -1471,4 +1516,77 @@ void idpf_psp_unregister(struct idpf_adapter *adapter)
 	 * next
 	 */
 	idpf_cancel_psp_work(adapter);
+}
+
+/**
+ * __idpf_psp_rx_process_skb - Decapsulate a packet with the PSP RX ptype
+ * @rxq: RX queue the packet was received on
+ * @skb: received packet, skb->data points to the network header
+ *
+ * Remove the UDP and PSP headers of a packet decrypted by the HW with
+ * psp_dev_rcv(), which also attaches the PSP extension of the PSP device of
+ * the netdev. The packet is dropped unless its PSP version is enabled: the HW
+ * decrypts it anyway, it must not be delivered as plain UDP. It is also
+ * dropped if the netdev has no PSP device of its own.
+ *
+ * Return: 0 on success, negative error code if the packet must be dropped.
+ */
+int __idpf_psp_rx_process_skb(struct idpf_rx_queue *rxq, struct sk_buff *skb)
+{
+	struct idpf_vport *vport = rxq->q_vector->vport;
+	struct idpf_adapter_psp *psp = &vport->adapter->psp;
+	struct psp_skb_ext *pse;
+	struct psp_dev *psd;
+	u32 versions = 0;
+	u16 dev_id;
+	int err;
+	u8 gen;
+
+	/* PSP dev-assoc lets any netdev use a PSP device: only report the PSP
+	 * device registered for this netdev, see idpf_psp_register()
+	 */
+	rcu_read_lock();
+	psd = rcu_dereference(vport->netdev->psp_dev);
+	if (psd && psd->main_netdev == vport->netdev)
+		versions = READ_ONCE(psd->config.versions);
+	if (!versions) {
+		rcu_read_unlock();
+		goto drop;
+	}
+	dev_id = psd->id;
+	rcu_read_unlock();
+
+	/* psp_dev_rcv() expects skb->data at the MAC header, which
+	 * eth_type_trans() already pulled. The ICV was removed by the HW.
+	 */
+	skb_push(skb, ETH_HLEN);
+	skb->mac_len = ETH_HLEN;
+	err = psp_dev_rcv(skb, dev_id, IDPF_PSP_GEN_UNKNOWN, false);
+	if (!err) {
+		/* psp_dev_rcv() moved the MAC header over the removed headers */
+		skb_reset_mac_header(skb);
+		skb->decrypted = 1;
+
+		/* The RX descriptor doesn't tell which master key decrypted
+		 * the packet, the packet does: the key phase bit of its SPI
+		 * selected it. Report the generation of the associations of
+		 * that master key, see idpf_psp_rx_spi_alloc().
+		 */
+		pse = skb_ext_find(skb, SKB_EXT_PSP);
+		gen = READ_ONCE(psp->rx_gen[!!(pse->spi &
+					       cpu_to_be32(PSP_SPI_KEY_PHASE))].gen);
+		if (gen == IDPF_PSP_GEN_UNKNOWN ||
+		    !(versions & BIT(pse->version)))
+			err = -EINVAL;
+		pse->generation = gen;
+	}
+	skb_pull(skb, ETH_HLEN);
+
+	if (!err)
+		return 0;
+
+drop:
+	atomic_inc(&psp->rx_drops);
+
+	return -EINVAL;
 }

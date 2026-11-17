@@ -1935,6 +1935,7 @@ skip_splitq_rx_init:
 			idpf_queue_assign(HSPLIT_EN, q, hs);
 			idpf_queue_assign(RSC_EN, q, rsc);
 			q->rx_ptype_lkup = adapter->splitq_pt_lkup;
+			q->psp_rx_ptype = idpf_psp_rx_ptype(adapter);
 
 setup_rxq:
 			q->desc_count = rsrc->rxq_desc_count;
@@ -3489,6 +3490,15 @@ static void idpf_rx_csum(struct idpf_rx_queue *rxq, struct sk_buff *skb,
 	if (unlikely(csum_bits.l4e))
 		goto checksum_fail;
 
+	/* The HW only reports the PSP RX ptype for packets it decrypted and
+	 * authenticated. The raw checksum covers the UDP and PSP headers that
+	 * were removed, see idpf_psp_rx_process_skb().
+	 */
+	if (idpf_psp_is_offload_rx(skb)) {
+		skb->ip_summed = CHECKSUM_UNNECESSARY;
+		return;
+	}
+
 	if (!csum_bits.raw_csum_valid ||
 	    decoded.inner_prot == LIBETH_RX_PT_INNER_SCTP) {
 		skb->ip_summed = CHECKSUM_UNNECESSARY;
@@ -3661,9 +3671,14 @@ __idpf_rx_process_skb_fields(struct idpf_rx_queue *rxq, struct sk_buff *skb,
 	struct libeth_rx_csum csum_bits;
 	struct libeth_rx_pt decoded;
 	u16 rx_ptype;
+	int err;
 
 	rx_ptype = le16_get_bits(rx_desc->ptype_err_fflags0,
 				 VIRTCHNL2_RX_FLEX_DESC_ADV_PTYPE_M);
+	err = idpf_psp_rx_process_skb(rxq, skb, rx_ptype);
+	if (err)
+		return err;
+
 	decoded = rxq->rx_ptype_lkup[rx_ptype];
 
 	/* process RSS/hash */

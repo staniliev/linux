@@ -782,6 +782,25 @@ static inline bool idpf_is_psp_ena(const struct idpf_adapter *adapter)
 	return IS_ENABLED(CONFIG_INET_PSP) && READ_ONCE(adapter->psp.enabled);
 }
 
+/**
+ * idpf_psp_rx_ptype - Get the ptype of decrypted PSP Rx packets
+ * @adapter: private data struct
+ *
+ * Not only if idpf_is_psp_ena(): the HW only reports the ptype for the packets
+ * it decrypted, which it also does if PSP offload couldn't be negotiated, e.g.
+ * after a hard reset. They must be dropped then, instead of being delivered as
+ * plain UDP, see idpf_psp_rx_process_skb().
+ *
+ * Return: the splitq ptype of decrypted PSP Rx packets reported by
+ * VIRTCHNL2_OP_GET_PTYPE_INFO, IDPF_INVALID_PTYPE_ID if the CP didn't report
+ * it
+ */
+static inline u16 idpf_psp_rx_ptype(const struct idpf_adapter *adapter)
+{
+	return IS_ENABLED(CONFIG_INET_PSP) ? adapter->psp.rx_ptype :
+					     IDPF_INVALID_PTYPE_ID;
+}
+
 #define IDPF_CAP_RSS (\
 	VIRTCHNL2_FLOW_IPV4_TCP		|\
 	VIRTCHNL2_FLOW_IPV4_UDP		|\

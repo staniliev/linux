@@ -165,6 +165,49 @@ netdev_tx_t idpf_psp_tx_drop_skb(struct idpf_tx_queue *tx_q,
 bool idpf_psp_tx_encap(struct idpf_tx_queue *tx_q, struct sk_buff *skb,
 		       const struct idpf_psp_tx *psp);
 
+int __idpf_psp_rx_process_skb(struct idpf_rx_queue *rxq, struct sk_buff *skb);
+
+/**
+ * idpf_psp_rx_process_skb - Decapsulate a decrypted PSP packet
+ * @rxq: RX queue the packet was received on
+ * @skb: received packet, skb->data points to the network header
+ * @rx_ptype: splitq ptype of the packet
+ *
+ * Inline, so that the other packets don't pay for a function call, see
+ * __idpf_psp_rx_process_skb().
+ *
+ * Return: 0 on success or if the packet isn't a decrypted PSP packet,
+ * negative error code if the packet must be dropped.
+ */
+static inline int idpf_psp_rx_process_skb(struct idpf_rx_queue *rxq,
+					  struct sk_buff *skb, u16 rx_ptype)
+{
+	/* Only decapsulate the decrypted PSP packets (MAC, IPV6, UDP, PSP, TCP,
+	 * PAY). psp_rx_ptype is IDPF_INVALID_PTYPE_ID if the CP didn't report
+	 * the PSP RX ptype. It is set even if PSP offload is disabled, see
+	 * idpf_psp_rx_ptype(): the packets are dropped then.
+	 */
+	if (likely(rx_ptype != rxq->psp_rx_ptype))
+		return 0;
+
+	return __idpf_psp_rx_process_skb(rxq, skb);
+}
+
+bool idpf_psp_is_rx_ptype(const struct virtchnl2_ptype *ptype);
+void idpf_psp_set_rx_ptype(struct idpf_adapter *adapter, u16 ptype);
+
+/**
+ * idpf_psp_is_offload_rx - Check if a received packet was decrypted
+ * @skb: the packet
+ *
+ * Return: true if the packet was decrypted and decapsulated, see
+ * idpf_psp_rx_process_skb()
+ */
+static inline bool idpf_psp_is_offload_rx(const struct sk_buff *skb)
+{
+	return skb_ext_find(skb, SKB_EXT_PSP);
+}
+
 #else /* !CONFIG_INET_PSP */
 
 static inline void idpf_psp_init(struct idpf_adapter *adapter) { }
@@ -220,6 +263,25 @@ idpf_psp_tx_ctx_desc(union idpf_flex_tx_ctx_desc *desc,
 static inline bool idpf_psp_tx_encap(struct idpf_tx_queue *tx_q,
 				     struct sk_buff *skb,
 				     const struct idpf_psp_tx *psp)
+{
+	return false;
+}
+
+static inline int idpf_psp_rx_process_skb(struct idpf_rx_queue *rxq,
+					  struct sk_buff *skb, u16 rx_ptype)
+{
+	return 0;
+}
+
+static inline bool idpf_psp_is_rx_ptype(const struct virtchnl2_ptype *ptype)
+{
+	return false;
+}
+
+static inline void idpf_psp_set_rx_ptype(struct idpf_adapter *adapter,
+					 u16 ptype) { }
+
+static inline bool idpf_psp_is_offload_rx(const struct sk_buff *skb)
 {
 	return false;
 }

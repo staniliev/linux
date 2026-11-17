@@ -442,6 +442,7 @@ enum virtchnl2_proto_hdr_type {
 	VIRTCHNL2_PROTO_HDR_ROCE		= 60,
 	VIRTCHNL2_PROTO_HDR_ROCEV1		= 61,
 	VIRTCHNL2_PROTO_HDR_ROCEV2		= 62,
+	VIRTCHNL2_PROTO_HDR_PSP			= 63,
 	/* Protocol ids up to 32767 are reserved.
 	 * 32768 - 65534 are used for user defined protocol ids.
 	 * VIRTCHNL2_PROTO_HDR_NO_PROTO is a mandatory protocol id.

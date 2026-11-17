@@ -491,6 +491,8 @@ struct idpf_tx_queue_stats {
  * @next_to_use: Next descriptor to use
  * @next_to_clean: Next descriptor to clean
  * @next_to_alloc: RX buffer to allocate at
+ * @psp_rx_ptype: splitq ptype of decrypted PSP packets, see
+ *		  idpf_psp_rx_ptype()
  * @xdp: XDP buffer with the current frame
  * @xsk: current XDP buffer in XSk mode
  * @pool: XSk pool if installed
@@ -548,6 +550,7 @@ struct idpf_rx_queue {
 	u32 next_to_use;
 	u32 next_to_clean;
 	u32 next_to_alloc;
+	u16 psp_rx_ptype;
 
 	union {
 		struct libeth_xdp_buff_stash xdp;

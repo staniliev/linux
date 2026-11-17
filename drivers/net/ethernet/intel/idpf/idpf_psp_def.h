@@ -154,6 +154,24 @@ struct idpf_psp_rx_key {
 	u8 key[VIRTCHNL2_PSP_KEY_SIZE_V0];
 };
 
+/* PSP device generation of a key phase whose master key isn't known */
+#define IDPF_PSP_GEN_UNKNOWN		0xff
+
+/**
+ * struct idpf_psp_rx_gen - Master key of a key phase of the SPIs
+ * @cp_gen: generation of the master key of the CP
+ * @gen: PSP device generation of the associations whose RX key the master
+ *	 key derives, IDPF_PSP_GEN_UNKNOWN if no RX key of the current master
+ *	 key of the key phase was allocated
+ *
+ * The key phase bit of an SPI selects one of the two master keys of the CP,
+ * see idpf_psp_rx_spi_alloc() and idpf_psp_rx_process_skb().
+ */
+struct idpf_psp_rx_gen {
+	u32 cp_gen;
+	u8 gen;
+};
+
 /**
  * struct idpf_adapter_psp - PSP offload state of an adapter
  * @enabled: PSP was negotiated with the CP in the last core init, see
@@ -172,6 +190,8 @@ struct idpf_psp_rx_key {
  *	    idpf_psp_gen_sync()
  * @cp_gen_valid: @cp_gen is set. The three are protected by the PSP device
  *		  lock.
+ * @rx_gen: master key of each key phase of the SPIs, protected by the PSP
+ *	    device lock. The RX path reads the generations without it.
  * @stats: last PSP device statistics read with
  *	   VIRTCHNL2_OP_GET_PSP_STATS, protected by the PSP device
  *	   lock, see idpf_psp_get_stats()
@@ -201,6 +221,9 @@ struct idpf_psp_rx_key {
  * @drain_lock: protects @drain_list
  * @drain_list: TX keys with packets to transmit before their SA index can be
  *		used, see idpf_psp_tx_drain()
+ * @rx_ptype: splitq ptype of decrypted PSP RX packets reported by
+ *	      VIRTCHNL2_OP_GET_PTYPE_INFO, IDPF_INVALID_PTYPE_ID if there is
+ *	      none, see idpf_psp_set_rx_ptype()
  * @keys_allocated: RX keys allocated
  * @keys_inserted: TX keys inserted into the SADB
  * @insert_errors: TX keys whose insertion failed
@@ -212,6 +235,7 @@ struct idpf_psp_rx_key {
  *		  index, see idpf_psp_tx_key_del()
  * @keys_refused: TX keys refused, SADB or insertion queue full
  * @tx_drops: PSP packets dropped on transmit
+ * @rx_drops: decrypted PSP packets dropped on receive
  * @psp_dev: the PSP device, see idpf_psp_register()
  * @caps: capabilities of @psp_dev
  */
@@ -224,6 +248,7 @@ struct idpf_adapter_psp {
 	u8 generation;
 	u32 cp_gen;
 	bool cp_gen_valid;
+	struct idpf_psp_rx_gen rx_gen[2];
 	struct idpf_psp_dev_stats {
 		u64 rx_packets;
 		u64 rx_bytes;
@@ -252,6 +277,7 @@ struct idpf_adapter_psp {
 	atomic_t sadb_used;
 	spinlock_t drain_lock;		/* protects drain_list */
 	struct list_head drain_list;
+	u16 rx_ptype;
 	atomic_t keys_allocated;
 	atomic_t keys_inserted;
 	atomic_t insert_errors;
@@ -262,6 +288,7 @@ struct idpf_adapter_psp {
 	atomic_t del_deferred;
 	atomic_t keys_refused;
 	atomic_t tx_drops;
+	atomic_t rx_drops;
 	struct psp_dev *psp_dev;
 	struct psp_dev_caps caps;
 };

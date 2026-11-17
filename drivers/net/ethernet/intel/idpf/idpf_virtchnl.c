@@ -2779,6 +2779,7 @@ static int idpf_send_get_rx_ptype_msg(struct idpf_adapter *adapter)
 	int buf_size = sizeof(*get_ptype_info);
 	struct libeth_rx_pt *singleq_pt_lkup;
 	struct libeth_rx_pt *splitq_pt_lkup;
+	u16 psp_rx_ptype = IDPF_INVALID_PTYPE_ID;
 	int ptypes_recvd = 0, ptype_offset;
 	u16 next_ptype_id = 0;
 
@@ -2860,6 +2861,8 @@ static int idpf_send_get_rx_ptype_msg(struct idpf_adapter *adapter)
 
 			idpf_parse_protocol_ids(ptype, &rx_pt);
 			idpf_finalize_ptype_lookup(&rx_pt);
+			if (idpf_psp_is_rx_ptype(ptype))
+				psp_rx_ptype = pt_10;
 
 			/* For a given protocol ID stack, the ptype value might
 			 * vary between ptype_id_10 and ptype_id_8. So store
@@ -2876,6 +2879,7 @@ static int idpf_send_get_rx_ptype_msg(struct idpf_adapter *adapter)
 	}
 
 out:
+	idpf_psp_set_rx_ptype(adapter, psp_rx_ptype);
 	adapter->splitq_pt_lkup = splitq_pt_lkup;
 	adapter->singleq_pt_lkup = singleq_pt_lkup;
 	splitq_pt_lkup = NULL;
