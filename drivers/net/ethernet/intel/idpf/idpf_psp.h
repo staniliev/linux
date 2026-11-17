@@ -19,6 +19,8 @@ void idpf_psp_rotation_event(struct idpf_adapter *adapter,
 struct idpf_psp_tx_key *idpf_psp_tx_key_alloc(void);
 void idpf_psp_tx_key_get(struct idpf_psp_tx_key *key);
 void idpf_psp_tx_key_put(struct idpf_psp_tx_key *key);
+void idpf_psp_tx_key_unuse(struct idpf_adapter *adapter,
+			   struct idpf_psp_tx_key *key);
 
 /**
  * idpf_psp_saidx_ok - Check an SA index returned by the CP

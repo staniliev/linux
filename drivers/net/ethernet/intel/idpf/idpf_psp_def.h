@@ -5,6 +5,8 @@
 
 #include <linux/kref.h>
 #include <linux/list.h>
+#include <linux/llist.h>
+#include <linux/refcount.h>
 #include <linux/spinlock.h>
 #include <linux/timer.h>
 #include <linux/workqueue.h>
@@ -32,9 +34,13 @@
 
 /**
  * struct idpf_psp_tx_key - State of a PSP TX key
- * @ref: reference count, held by the PSP association, see
- *	 idpf_psp_tx_key_add(), and by the lists and the insert request the
- *	 key is on
+ * @ref: reference count, held by the users of the SA index, see @tx_users,
+ *	 and by the lists and the insert request the key is on
+ * @tx_users: users of the SA index: the PSP association, until it deletes
+ *	      the key, and each packet handed to a TX ring, until its TX
+ *	      buffer is completed or released. The SA index is only queued for
+ *	      deletion from the SADB once it has no user left, see
+ *	      idpf_psp_tx_key_unuse(). 0 if the key has no PSP association.
  * @lock: protects @idx and @hw_idx updates, and @tx_queue
  * @idx: SA index the TX path uses, or IDPF_PSP_IDX_IN_PROG,
  *	 IDPF_PSP_IDX_ERROR or IDPF_PSP_IDX_DELETED. Read without @lock.
@@ -43,19 +49,25 @@
  * @key: the key, wiped once copied into the insert request
  * @ins_node: entry in the insert queue, see idpf_psp_queue_insert()
  * @del_node: entry in the delete queue, see idpf_psp_queue_delete()
+ * @del_llnode: entry in the list of the TX keys ready for the delete queue,
+ *		see idpf_psp_tx_key_unuse(). A key is never on both.
  * @del_single: delete @hw_idx in a request of its own, after a request that
  *		failed
  * @rcu: for freeing the key after the RCU readers of the TX path
  */
 struct idpf_psp_tx_key {
 	struct kref ref;
+	refcount_t tx_users;
 	spinlock_t lock;		/* protects the SA indexes and tx_queue */
 	u32 idx;
 	u32 hw_idx;
 	__be32 spi;
 	u8 key[VIRTCHNL2_PSP_KEY_SIZE_V0];
 	struct list_head ins_node;
-	struct list_head del_node;
+	union {
+		struct list_head del_node;
+		struct llist_node del_llnode;
+	};
 	bool del_single;
 	struct rcu_head rcu;
 };
@@ -112,6 +124,9 @@ struct idpf_psp_rx_key {
  *		 PSP was negotiated
  * @del_lock: protects @del_list, @del_in_flight, @del_late and @del_stopped
  * @del_list: TX keys whose SA index is queued for deletion
+ * @del_ready: TX keys whose SA index lost its last user in the TX completion
+ *	       path, which can't take @del_lock: the PSP work moves them to
+ *	       @del_list, see idpf_send_delete_psp_keys()
  * @del_in_flight: a deletion request is in flight, see
  *		   idpf_send_delete_psp_keys()
  * @del_late: SA indexes reported deleted by late replies received while
@@ -135,6 +150,8 @@ struct idpf_psp_rx_key {
  * @keys_removed: SA indexes deleted
  * @keys_lost: SA indexes that couldn't be deleted
  * @del_retries: SA indexes retried after a failed deletion request
+ * @del_deferred: TX keys deleted while packets in the TX rings used their SA
+ *		  index, see idpf_psp_tx_key_del()
  * @keys_refused: TX keys refused, SADB or insertion queue full
  * @psp_dev: the PSP device, see idpf_psp_register()
  * @caps: capabilities of @psp_dev
@@ -162,6 +179,7 @@ struct idpf_adapter_psp {
 	bool initialized;
 	spinlock_t del_lock;		/* protects the deletions */
 	struct list_head del_list;
+	struct llist_head del_ready;
 	bool del_in_flight;
 	u32 del_late;
 	bool del_stopped;
@@ -180,6 +198,7 @@ struct idpf_adapter_psp {
 	atomic_t keys_removed;
 	atomic_t keys_lost;
 	atomic_t del_retries;
+	atomic_t del_deferred;
 	atomic_t keys_refused;
 	struct psp_dev *psp_dev;
 	struct psp_dev_caps caps;

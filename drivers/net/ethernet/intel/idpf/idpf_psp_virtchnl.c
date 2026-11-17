@@ -422,7 +422,8 @@ static void idpf_psp_delete_done(struct idpf_adapter *adapter,
  * @adapter: Driver specific private structure
  *
  * Send one synchronous VIRTCHNL2_OP_PSP_DELETE_KEYS request for the SA indexes
- * queued by idpf_psp_queue_delete():
+ * queued by idpf_psp_queue_delete(), and by the TX completion path, see
+ * idpf_psp_tx_key_unuse():
  * - the CP fails the request if any SA index is invalid: the SA indexes of a
  *   failed request are retried once each, in a request of their own;
  * - the CP stops the deletion at the first hardware or config queue error:
@@ -450,6 +451,7 @@ bool idpf_send_delete_psp_keys(struct idpf_adapter *adapter)
 	struct idpf_psp_tx_key *key, *tmp;
 	u32 i, removed, num_keys = 0;
 	bool single = false, more;
+	struct llist_node *ready;
 	LIST_HEAD(batch);
 	size_t buf_size;
 	int err;
@@ -458,7 +460,13 @@ bool idpf_send_delete_psp_keys(struct idpf_adapter *adapter)
 				   sa_indexes, IDPF_PSP_DELETE_KEYS_MAX) >
 		     LIBIE_CTLQ_MAX_BUF_LEN);
 
+	/* In the order their last packet was completed */
+	ready = llist_reverse_order(llist_del_all(&psp->del_ready));
+
 	spin_lock_bh(&psp->del_lock);
+	llist_for_each_entry_safe(key, tmp, ready, del_llnode)
+		list_add_tail(&key->del_node, &psp->del_list);
+
 	list_for_each_entry_safe(key, tmp, &psp->del_list, del_node) {
 		/* SA indexes of a failed request are deleted on their own */
 		if (num_keys == IDPF_PSP_DELETE_KEYS_MAX ||
@@ -472,7 +480,7 @@ bool idpf_send_delete_psp_keys(struct idpf_adapter *adapter)
 			break;
 		}
 	}
-	more = !list_empty(&psp->del_list);
+	more = !list_empty(&psp->del_list) || !llist_empty(&psp->del_ready);
 	spin_unlock_bh(&psp->del_lock);
 
 	if (!num_keys)
@@ -688,16 +696,31 @@ static void idpf_psp_insert_requeue(struct idpf_adapter *adapter,
 				    struct idpf_psp_insert_req *req)
 {
 	struct idpf_adapter_psp *psp = &adapter->psp;
-	u32 i;
+	struct idpf_psp_tx_key *key;
+	u32 i, j = req->num_keys;
 
 	spin_lock_bh(&psp->insert_lock);
 	if (psp->insert_req == req)
 		psp->insert_req = NULL;
 	/* In request order, at the head of the queue */
-	for (i = req->num_keys; i; i--)
-		list_add(&req->keys[i - 1]->ins_node, &psp->ins_list);
-	WRITE_ONCE(psp->ins_queued, psp->ins_queued + req->num_keys);
+	for (i = req->num_keys; i; i--) {
+		key = req->keys[i - 1];
+		/* Deleted meanwhile, see idpf_psp_tx_key_delete(): moved to the
+		 * end of the request, whose slots from i on were processed
+		 */
+		if (READ_ONCE(key->idx) == IDPF_PSP_IDX_DELETED) {
+			req->keys[--j] = key;
+			continue;
+		}
+		list_add(&key->ins_node, &psp->ins_list);
+	}
+	WRITE_ONCE(psp->ins_queued, psp->ins_queued + j);
 	spin_unlock_bh(&psp->insert_lock);
+
+	for (i = j; i < req->num_keys; i++) {
+		atomic_dec(&psp->sadb_used);
+		idpf_psp_tx_key_put(req->keys[i]);
+	}
 
 	kfree(req);
 	idpf_retry_psp_work(adapter);

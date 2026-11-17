@@ -205,6 +205,7 @@ void idpf_psp_init(struct idpf_adapter *adapter)
 	if (!psp->initialized) {
 		spin_lock_init(&psp->del_lock);
 		INIT_LIST_HEAD(&psp->del_list);
+		init_llist_head(&psp->del_ready);
 		INIT_DELAYED_WORK(&psp->work, idpf_psp_work);
 		spin_lock_init(&psp->insert_lock);
 		timer_setup(&psp->insert_timer, idpf_psp_insert_timeout, 0);
@@ -245,6 +246,7 @@ void idpf_psp_init(struct idpf_adapter *adapter)
 	/* The counters cover the time since the core init */
 	atomic_set(&psp->keys_allocated, 0);
 	atomic_set(&psp->del_retries, 0);
+	atomic_set(&psp->del_deferred, 0);
 	atomic_set(&psp->keys_inserted, 0);
 	atomic_set(&psp->insert_errors, 0);
 	atomic_set(&psp->insert_late, 0);
@@ -262,6 +264,11 @@ void idpf_psp_init(struct idpf_adapter *adapter)
  * insert request in flight are failed here. The SA indexes queued for deletion
  * are dropped, as the SADB is flushed by the reset or remove that follows, see
  * idpf_psp_queue_delete().
+ *
+ * The TX buffers were released before, when the netdevs were closed on a
+ * reset, or the vports stopped on remove and shutdown: no packet holds a count
+ * on a TX key anymore. The keys which the TX completion path handed to the PSP
+ * work, see idpf_psp_tx_key_unuse(), are dropped as well.
  */
 void idpf_psp_quiesce(struct idpf_adapter *adapter)
 {
@@ -308,6 +315,11 @@ void idpf_psp_quiesce(struct idpf_adapter *adapter)
 		list_del_init(&key->del_node);
 		idpf_psp_tx_key_put(key);
 	}
+
+	/* Handed to the PSP work by the TX completion path, which is stopped */
+	llist_for_each_entry_safe(key, tmp, llist_del_all(&psp->del_ready),
+				  del_llnode)
+		idpf_psp_tx_key_put(key);
 }
 
 /**
@@ -390,9 +402,10 @@ void idpf_psp_tx_key_put(struct idpf_psp_tx_key *key)
  *
  * The deletion requests are sent by the PSP work, which releases the
  * reference taken on @key once the SA index was deleted, see
- * idpf_send_delete_psp_keys(). No deletion is queued during a reset or
- * remove, nor once idpf_psp_quiesce() dropped the queued ones: the SADB is
- * flushed by the reset, and by the function reset on remove.
+ * idpf_send_delete_psp_keys(). The SA index must have no user left, see
+ * idpf_psp_tx_key_unuse(). No deletion is queued during a reset or remove, nor
+ * once idpf_psp_quiesce() dropped the queued ones: the SADB is flushed by the
+ * reset, and by the function reset on remove.
  */
 void idpf_psp_queue_delete(struct idpf_adapter *adapter,
 			   struct idpf_psp_tx_key *key)
@@ -414,6 +427,53 @@ void idpf_psp_queue_delete(struct idpf_adapter *adapter,
 
 	if (queued)
 		idpf_queue_psp_work(adapter);
+}
+
+/**
+ * idpf_psp_tx_key_unuse - Drop the count of a packet on a TX key
+ * @adapter: private data struct
+ * @key: the TX key
+ *
+ * Documentation/networking/psp.rst requires the TX completions to be reported
+ * to BQL in queue order, so that once BQL reached the mark which PSP core
+ * waits for before it deletes a TX key, no earlier descriptor can still
+ * reference the key. In flow scheduling mode (VIRTCHNL2_TXQ_SCHED_MODE_FLOW)
+ * the buffers can be completed out of order: this doesn't hold, and the driver
+ * doesn't rely on it.
+ *
+ * Instead, each packet which carries the SA index of a TX key holds a count
+ * on the key (tx_users), from before its context descriptor is written until
+ * its TX buffer is completed or released. The SA index is only deleted from
+ * the SADB once the PSP association of the key and all these packets are
+ * gone: no descriptor which references it can be outstanding when the
+ * deletion is sent, whatever the order of the completions, which is the
+ * purpose of the rule. PSP core is unchanged, and its grace period still
+ * comes first. The device is assumed not to need the SA of a packet anymore
+ * once it reported its completion, as PSP core assumes when it deletes the TX
+ * key of a destroyed socket, whose packets were completed and freed.
+ *
+ * A count of zero is final, so the SA index is queued for deletion once, by
+ * whoever drops the last count: idpf_psp_tx_key_del(), or a packet here. This
+ * is the TX completion path, which netpoll may run with interrupts disabled,
+ * while del_lock is taken with bottom halves disabled: the key is handed to
+ * the PSP work on a lockless list, with the reference of the users, see
+ * idpf_send_delete_psp_keys(). Not during a reset or remove, as in
+ * idpf_psp_queue_delete().
+ */
+void idpf_psp_tx_key_unuse(struct idpf_adapter *adapter,
+			   struct idpf_psp_tx_key *key)
+{
+	if (!refcount_dec_and_test(&key->tx_users))
+		return;
+
+	if (idpf_is_reset_in_prog(adapter) ||
+	    test_bit(IDPF_REMOVE_IN_PROG, adapter->flags)) {
+		idpf_psp_tx_key_put(key);
+		return;
+	}
+
+	llist_add(&key->del_llnode, &adapter->psp.del_ready);
+	idpf_queue_psp_work(adapter);
 }
 
 /**
@@ -509,6 +569,149 @@ int idpf_psp_queue_insert(struct idpf_adapter *adapter,
 	idpf_queue_psp_work(adapter);
 
 	return 0;
+}
+
+/**
+ * idpf_psp_assoc_key - Get the location of the TX key of a PSP association
+ * @pas: the PSP association
+ *
+ * Return: the driver data of @pas, which holds a pointer to its TX key, see
+ * idpf_psp_register().
+ */
+static struct idpf_psp_tx_key __rcu **idpf_psp_assoc_key(struct psp_assoc *pas)
+{
+	return (struct idpf_psp_tx_key __rcu **)pas->drv_data;
+}
+
+/**
+ * idpf_psp_tx_key_delete - Delete a TX key
+ * @adapter: private data struct
+ * @key: the TX key
+ *
+ * Mark the key deleted, so that the TX path drops its packets, and cancel its
+ * insertion if it is still queued.
+ *
+ * Return: true if the key has an SA index, to delete from the SADB once it
+ * has no user left, see idpf_psp_tx_key_del(). False if it has none, or none
+ * yet: the SA index of an insertion in flight is deleted once it completes.
+ */
+static bool idpf_psp_tx_key_delete(struct idpf_adapter *adapter,
+				   struct idpf_psp_tx_key *key)
+{
+	struct idpf_adapter_psp *psp = &adapter->psp;
+	bool queued, inserted;
+
+	spin_lock_bh(&key->lock);
+	WRITE_ONCE(key->idx, IDPF_PSP_IDX_DELETED);
+	/* If the insertion is pending, its SA index is deleted once it
+	 * completes, see idpf_psp_tx_key_inserted()
+	 */
+	inserted = idpf_psp_idx_valid(key->hw_idx);
+	spin_unlock_bh(&key->lock);
+
+	/* Cancel the insertion if the key is still queued for it. Marked
+	 * deleted first: idpf_psp_insert_requeue() doesn't queue it again.
+	 */
+	spin_lock_bh(&psp->insert_lock);
+	queued = !list_empty(&key->ins_node);
+	if (queued) {
+		list_del_init(&key->ins_node);
+		WRITE_ONCE(psp->ins_queued, psp->ins_queued - 1);
+	}
+	spin_unlock_bh(&psp->insert_lock);
+
+	if (queued) {
+		atomic_dec(&psp->sadb_used);
+		idpf_psp_tx_key_put(key);
+	}
+
+	return inserted;
+}
+
+/**
+ * idpf_psp_tx_key_add - Add a PSP TX key
+ * @psd: PSP device
+ * @pas: PSP association of the key
+ * @extack: netlink extended ack for error reporting
+ *
+ * Queue the TX key for insertion into the SADB and store its state in the
+ * driver data of @pas. The SA index is used by the TX path once the insertion
+ * completed, see idpf_psp_tx_key_inserted(), the packets transmitted before
+ * are queued until then.
+ *
+ * Return: 0 on success, negative error code on failure.
+ */
+static int idpf_psp_tx_key_add(struct psp_dev *psd, struct psp_assoc *pas,
+			       struct netlink_ext_ack *extack)
+{
+	struct idpf_adapter *adapter = idpf_netdev_to_adapter(psd->main_netdev);
+	struct idpf_psp_tx_key *key;
+	int err;
+
+	/* Only version 0 keys are inserted, see idpf_psp_register() */
+	if (psp_key_size(pas->version) != sizeof(key->key)) {
+		NL_SET_ERR_MSG_MOD(extack, "Unsupported PSP version");
+		return -EOPNOTSUPP;
+	}
+
+	key = idpf_psp_tx_key_alloc();
+	if (!key)
+		return -ENOMEM;
+
+	key->spi = pas->tx.spi;
+	memcpy(key->key, pas->tx.key, sizeof(key->key));
+	/* The association uses the SA index until idpf_psp_tx_key_del() */
+	refcount_set(&key->tx_users, 1);
+
+	err = idpf_psp_queue_insert(adapter, key);
+	if (err) {
+		NL_SET_ERR_MSG_MOD(extack, "PSP SADB full");
+		idpf_psp_tx_key_put(key);
+		return err;
+	}
+
+	/* The reference of the users of the SA index, see idpf_psp_tx_key_del() */
+	rcu_assign_pointer(*idpf_psp_assoc_key(pas), key);
+
+	return 0;
+}
+
+/**
+ * idpf_psp_tx_key_del - Delete a PSP TX key
+ * @psd: PSP device
+ * @pas: PSP association of the key
+ */
+static void idpf_psp_tx_key_del(struct psp_dev *psd, struct psp_assoc *pas)
+{
+	struct idpf_adapter *adapter = idpf_netdev_to_adapter(psd->main_netdev);
+	struct idpf_psp_tx_key __rcu **slot = idpf_psp_assoc_key(pas);
+	struct idpf_psp_tx_key *key;
+	bool inserted;
+
+	key = rcu_dereference_protected(*slot, lockdep_is_held(&psd->lock));
+	if (!key)
+		return;
+
+	/* The TX path may still see the key, it is freed after an RCU grace
+	 * period, see idpf_psp_tx_key_free()
+	 */
+	RCU_INIT_POINTER(*slot, NULL);
+
+	inserted = idpf_psp_tx_key_delete(adapter, key);
+
+	/* Packets in the TX rings still use the SA index, e.g. the device
+	 * completed later packets first: the last one queues it for deletion,
+	 * see idpf_psp_tx_key_unuse()
+	 */
+	if (!refcount_dec_and_test(&key->tx_users)) {
+		atomic_inc(&adapter->psp.del_deferred);
+		return;
+	}
+
+	if (inserted)
+		idpf_psp_queue_delete(adapter, key);
+	/* The reference of the users of the SA index */
+	idpf_psp_tx_key_put(key);
 }
 
 /**
@@ -749,6 +952,8 @@ static void idpf_psp_get_stats(struct psp_dev *psd, struct psp_dev_stats *stats)
 static struct psp_dev_ops idpf_psp_ops = {
 	.set_config	= idpf_psp_set_config,
 	.rx_spi_alloc	= idpf_psp_rx_spi_alloc,
+	.tx_key_add	= idpf_psp_tx_key_add,
+	.tx_key_del	= idpf_psp_tx_key_del,
 	.key_rotate	= idpf_psp_key_rotate,
 	.get_stats	= idpf_psp_get_stats,
 };
@@ -772,6 +977,8 @@ void idpf_psp_register(struct idpf_adapter *adapter)
 	    !test_bit(IDPF_VPORT_REG_NETDEV, adapter->vport_config[0]->flags))
 		return;
 
+	/* The driver data of an association holds a pointer to its TX key */
+	adapter->psp.caps.assoc_drv_spc = sizeof(struct idpf_psp_tx_key *);
 	/* The driver only allocates and inserts PSP version 0 keys */
 	adapter->psp.caps.versions = BIT(PSP_VERSION_HDR0_AES_GCM_128);
 
