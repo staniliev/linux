@@ -2,6 +2,7 @@
 /* Copyright (C) 2023 Intel Corporation */
 
 #include "idpf.h"
+#include "idpf_psp.h"
 #include "idpf_ptp.h"
 #include "idpf_virtchnl.h"
 #include "xdp.h"
@@ -2852,7 +2853,7 @@ static void idpf_tx_splitq_map(struct idpf_tx_queue *tx_q,
 	nq = netdev_get_tx_queue(tx_q->netdev, tx_q->idx);
 	netdev_tx_sent_queue(nq, first->bytes);
 
-	idpf_tx_buf_hw_update(tx_q, i, netdev_xmit_more());
+	idpf_tx_buf_hw_update(tx_q, i, netdev_xmit_more() && !params->flush);
 }
 
 /**
@@ -3124,14 +3125,17 @@ static void idpf_tx_splitq_set_txtime(const struct sk_buff *skb,
  * idpf_tx_splitq_frame - Sends buffer on Tx ring using flex descriptors
  * @skb: send buffer
  * @tx_q: queue to send buffer on
+ * @psp: PSP parameters of the packet, NULL if it isn't a PSP packet
  *
  * Return: NETDEV_TX_OK if sent, else an error code
  */
 static netdev_tx_t idpf_tx_splitq_frame(struct sk_buff *skb,
-					struct idpf_tx_queue *tx_q)
+					struct idpf_tx_queue *tx_q,
+					const struct idpf_psp_tx *psp)
 {
 	struct idpf_tx_splitq_params tx_params = {
 		.prev_ntu = tx_q->next_to_use,
+		.flush = psp && psp->queued,
 	};
 	union idpf_flex_tx_ctx_desc *ctx_desc;
 	struct idpf_tx_buf *first;
@@ -3260,6 +3264,7 @@ static netdev_tx_t idpf_tx_splitq_frame(struct sk_buff *skb,
 netdev_tx_t idpf_tx_start(struct sk_buff *skb, struct net_device *netdev)
 {
 	const struct idpf_vport *vport = idpf_netdev_to_vport(netdev);
+	struct idpf_psp_tx psp = { };
 	struct idpf_tx_queue *tx_q;
 
 	if (unlikely(skb_get_queue_mapping(skb) >=
@@ -3280,10 +3285,92 @@ netdev_tx_t idpf_tx_start(struct sk_buff *skb, struct net_device *netdev)
 		return NETDEV_TX_OK;
 	}
 
+	switch (idpf_psp_tx_prep(vport, tx_q, skb, &psp)) {
+	case IDPF_PSP_TX_SEND:
+		/* Only on the splitq TX path, see idpf_psp_tx_prep() */
+		return idpf_tx_splitq_frame(skb, tx_q, &psp);
+	case IDPF_PSP_TX_CONSUMED:
+		/* Queued until its SA index is known, or dropped: kick the HW
+		 * for the packets sent before it, see idpf_tx_splitq_map()
+		 */
+		idpf_tx_buf_hw_update(tx_q, tx_q->next_to_use, false);
+
+		return NETDEV_TX_OK;
+	default:
+		break;
+	}
+
 	if (idpf_is_queue_model_split(vport->dflt_qv_rsrc.txq_model))
-		return idpf_tx_splitq_frame(skb, tx_q);
+		return idpf_tx_splitq_frame(skb, tx_q, NULL);
 	else
 		return idpf_tx_singleq_frame(skb, tx_q);
+}
+
+/**
+ * idpf_tx_psp_xmit - Transmit a PSP packet that waited for its SA index
+ * @skb: the packet, transmitted on the TX queue the stack selected for it
+ * @key: TX key the packet waited for
+ * @psp: PSP parameters of the packet
+ *
+ * Called from the PSP work, see idpf_psp_tx_drain_key(). Like the stack calls
+ * idpf_tx_start(): with bottom halves disabled and the TX queue locked.
+ * The packet is only transmitted if its socket still uses @key, checked in
+ * the RCU read-side critical section which accounts the packet in BQL, see
+ * idpf_psp_tx_key_in_use().
+ *
+ * Return: false if the packet was dropped here, true if it was handed to the
+ * splitq TX path.
+ */
+bool idpf_tx_psp_xmit(struct sk_buff *skb, const struct idpf_psp_tx_key *key,
+		      const struct idpf_psp_tx *psp)
+{
+	u16 qidx = skb_get_queue_mapping(skb);
+	struct net_device *netdev = skb->dev;
+	netdev_tx_t ret = NETDEV_TX_BUSY;
+	const struct idpf_vport *vport;
+	struct netdev_queue *nq;
+
+	/* Read without the netdev instance lock, the number of queues of the
+	 * vport is checked with the TX queue locked below
+	 */
+	if (unlikely(qidx >= READ_ONCE(netdev->real_num_tx_queues)))
+		goto drop;
+
+	nq = netdev_get_tx_queue(netdev, qidx);
+
+	local_bh_disable();
+	__netif_tx_lock(nq, smp_processor_id());
+	rcu_read_lock();
+
+	/* The vport and its queues are only stable while the queue runs. Like
+	 * netpoll, ignore the BQL limit, which only applies to the qdisc. The
+	 * packet is dropped if the netdev is down, if the driver stopped the
+	 * queue, e.g. when the TX ring is full, or if its socket doesn't use
+	 * the TX key anymore.
+	 */
+	vport = idpf_netdev_to_vport(netdev);
+	if (netif_running(netdev) && !netif_xmit_frozen_or_drv_stopped(nq) &&
+	    vport && qidx < vport->num_txq - vport->num_xdp_txq &&
+	    idpf_psp_tx_key_in_use(skb, key)) {
+		struct idpf_tx_queue *tx_q = vport->txqs[qidx];
+
+		/* Writes the tail, see struct idpf_psp_tx */
+		ret = idpf_tx_splitq_frame(skb, tx_q, psp);
+		if (ret == NETDEV_TX_OK)
+			txq_trans_cond_update(nq);
+	}
+
+	rcu_read_unlock();
+	__netif_tx_unlock(nq);
+	local_bh_enable();
+
+	if (ret == NETDEV_TX_OK)
+		return true;
+
+drop:
+	kfree_skb_reason(skb, SKB_DROP_REASON_PSP_OUTPUT);
+
+	return false;
 }
 
 /**

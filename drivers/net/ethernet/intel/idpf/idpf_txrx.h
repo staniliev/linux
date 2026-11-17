@@ -189,6 +189,8 @@ struct idpf_tx_offload_params {
  * @prev_ntu: stored TxQ next_to_use in case of rollback
  * @prev_refill_ntc: stored refillq next_to_clean in case of packet rollback
  * @prev_refill_gen: stored refillq generation bit in case of packet rollback
+ * @flush: write the tail even if netdev_xmit_more(), which only applies to
+ *	   the packets of the stack
  */
 struct idpf_tx_splitq_params {
 	enum idpf_tx_desc_dtype_value dtype;
@@ -203,6 +205,7 @@ struct idpf_tx_splitq_params {
 	u16 prev_ntu;
 	u16 prev_refill_ntc;
 	bool prev_refill_gen;
+	bool flush;
 };
 
 enum idpf_tx_ctx_desc_eipt_offload {
@@ -1123,5 +1126,10 @@ bool idpf_rx_process_skb_fields(struct sk_buff *skb,
 int idpf_tso(struct sk_buff *skb, struct idpf_tx_offload_params *off);
 
 void idpf_wait_for_sw_marker_completion(const struct idpf_tx_queue *txq);
+
+struct idpf_psp_tx;
+struct idpf_psp_tx_key;
+bool idpf_tx_psp_xmit(struct sk_buff *skb, const struct idpf_psp_tx_key *key,
+		      const struct idpf_psp_tx *psp);
 
 #endif /* !_IDPF_TXRX_H_ */

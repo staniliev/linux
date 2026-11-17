@@ -7,6 +7,7 @@
 #include <linux/list.h>
 #include <linux/llist.h>
 #include <linux/refcount.h>
+#include <linux/skbuff.h>
 #include <linux/spinlock.h>
 #include <linux/timer.h>
 #include <linux/workqueue.h>
@@ -53,6 +54,8 @@
  *		see idpf_psp_tx_key_unuse(). A key is never on both.
  * @del_single: delete @hw_idx in a request of its own, after a request that
  *		failed
+ * @tx_queue: packets waiting for the SA index, see idpf_psp_tx_queue_skb()
+ * @drain_node: entry in the drain list, see idpf_psp_tx_drain()
  * @rcu: for freeing the key after the RCU readers of the TX path
  */
 struct idpf_psp_tx_key {
@@ -69,6 +72,8 @@ struct idpf_psp_tx_key {
 		struct llist_node del_llnode;
 	};
 	bool del_single;
+	struct sk_buff_head tx_queue;
+	struct list_head drain_node;
 	struct rcu_head rcu;
 };
 
@@ -85,6 +90,32 @@ struct idpf_psp_insert_req {
 	struct idpf_adapter *adapter;
 	u32 num_keys;
 	struct idpf_psp_tx_key *keys[] __counted_by(num_keys);
+};
+
+/**
+ * struct idpf_psp_tx - PSP parameters of a TX packet
+ * @key: the TX key
+ * @saidx: SA index of the TX key
+ * @queued: sent by the PSP work, see idpf_psp_tx_drain_key()
+ */
+struct idpf_psp_tx {
+	struct idpf_psp_tx_key *key;
+	u32 saidx;
+	bool queued;
+};
+
+/**
+ * enum idpf_psp_tx_verdict - What to do with a TX packet, see
+ * idpf_psp_tx_prep()
+ * @IDPF_PSP_TX_PLAIN: not a PSP packet
+ * @IDPF_PSP_TX_SEND: PSP packet with a valid SA index
+ * @IDPF_PSP_TX_CONSUMED: PSP packet queued until its SA index is known, or
+ *			  dropped
+ */
+enum idpf_psp_tx_verdict {
+	IDPF_PSP_TX_PLAIN,
+	IDPF_PSP_TX_SEND,
+	IDPF_PSP_TX_CONSUMED,
 };
 
 /**
@@ -143,6 +174,9 @@ struct idpf_psp_rx_key {
  * @ins_list: TX keys queued for insertion
  * @ins_queued: number of keys in @ins_list
  * @sadb_used: SADB entries used, or reserved by keys queued for insertion
+ * @drain_lock: protects @drain_list
+ * @drain_list: TX keys with packets to transmit before their SA index can be
+ *		used, see idpf_psp_tx_drain()
  * @keys_allocated: RX keys allocated
  * @keys_inserted: TX keys inserted into the SADB
  * @insert_errors: TX keys whose insertion failed
@@ -153,6 +187,7 @@ struct idpf_psp_rx_key {
  * @del_deferred: TX keys deleted while packets in the TX rings used their SA
  *		  index, see idpf_psp_tx_key_del()
  * @keys_refused: TX keys refused, SADB or insertion queue full
+ * @tx_drops: PSP packets dropped on transmit
  * @psp_dev: the PSP device, see idpf_psp_register()
  * @caps: capabilities of @psp_dev
  */
@@ -191,6 +226,8 @@ struct idpf_adapter_psp {
 	struct list_head ins_list;
 	u32 ins_queued;
 	atomic_t sadb_used;
+	spinlock_t drain_lock;		/* protects drain_list */
+	struct list_head drain_list;
 	atomic_t keys_allocated;
 	atomic_t keys_inserted;
 	atomic_t insert_errors;
@@ -200,6 +237,7 @@ struct idpf_adapter_psp {
 	atomic_t del_retries;
 	atomic_t del_deferred;
 	atomic_t keys_refused;
+	atomic_t tx_drops;
 	struct psp_dev *psp_dev;
 	struct psp_dev_caps caps;
 };
