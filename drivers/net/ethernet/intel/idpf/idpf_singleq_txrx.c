@@ -4,6 +4,7 @@
 #include <net/libeth/xdp.h>
 
 #include "idpf.h"
+#include "idpf_psp.h"
 
 /**
  * idpf_tx_singleq_csum - Enable tx checksum offloads
@@ -451,6 +452,8 @@ netdev_tx_t idpf_tx_singleq_frame(struct sk_buff *skb,
 	/* record the location of the first descriptor for this packet */
 	first = &tx_q->tx_buf[tx_q->next_to_use];
 	first->skb = skb;
+	/* Not a PSP packet, for idpf_tx_buf_clean() if it is marked decrypted */
+	idpf_psp_tx_skb_use(skb, NULL);
 
 	if (tso) {
 		first->packets = offload.tso_segs;

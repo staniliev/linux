@@ -105,6 +105,24 @@ struct idpf_psp_tx {
 };
 
 /**
+ * struct idpf_psp_tx_cb - PSP state of a packet in a TX ring
+ * @key: TX key whose SA index the packet uses, NULL if it isn't a PSP packet
+ *
+ * In skb->cb of the packets marked decrypted, which the driver owns once the
+ * packet can't be requeued anymore, until its TX buffer is completed or
+ * released: the TX buffer has no room for a pointer. See
+ * idpf_psp_tx_skb_use().
+ */
+struct idpf_psp_tx_cb {
+	struct idpf_psp_tx_key *key;
+};
+
+static_assert(sizeof(struct idpf_psp_tx_cb) <=
+	      sizeof_field(struct sk_buff, cb));
+
+#define IDPF_PSP_TX_CB(skb)	((struct idpf_psp_tx_cb *)(skb)->cb)
+
+/**
  * enum idpf_psp_tx_verdict - What to do with a TX packet, see
  * idpf_psp_tx_prep()
  * @IDPF_PSP_TX_PLAIN: not a PSP packet

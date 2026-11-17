@@ -70,8 +70,11 @@ static void idpf_tx_buf_clean(struct idpf_tx_queue *txq)
 	xdp_frame_bulk_init(&bq);
 
 	/* Free all the Tx buffer sk_buffs */
-	for (u32 i = 0; i < txq->buf_pool_size; i++)
+	for (u32 i = 0; i < txq->buf_pool_size; i++) {
+		if (txq->tx_buf[i].type == LIBETH_SQE_SKB)
+			idpf_psp_tx_skb_done(txq, txq->tx_buf[i].skb);
 		libeth_tx_complete_any(&txq->tx_buf[i], &cp);
+	}
 
 	xdp_flush_frame_bulk(&bq);
 }
@@ -2137,6 +2140,7 @@ static void idpf_tx_splitq_clean(struct idpf_tx_queue *tx_q, u16 end,
 			break;
 
 		eop_idx = tx_buf->rs_idx;
+		idpf_psp_tx_skb_done(tx_q, tx_buf->skb);
 		libeth_tx_complete(tx_buf, &cp);
 
 		/* unmap remaining buffers */
@@ -2178,6 +2182,8 @@ static void idpf_tx_clean_bufs(struct idpf_tx_queue *txq, u32 buf_id,
 
 	tx_buf = &txq->tx_buf[buf_id];
 	if (tx_buf->type == LIBETH_SQE_SKB) {
+		idpf_psp_tx_skb_done(txq, tx_buf->skb);
+
 		if (skb_shinfo(tx_buf->skb)->tx_flags & SKBTX_IN_PROGRESS)
 			idpf_tx_read_tstamp(txq, tx_buf->skb);
 
@@ -2657,6 +2663,9 @@ static void idpf_tx_splitq_pkt_err_unmap(struct idpf_tx_queue *txq,
 	u64_stats_inc(&txq->q_stats.dma_map_errs);
 	u64_stats_update_end(&txq->stats_sync);
 
+	/* The device won't see the descriptors of the packet */
+	idpf_psp_tx_skb_done(txq, first->skb);
+
 	libeth_tx_complete(tx_buf, &cp);
 	while (idpf_tx_buf_next(tx_buf) != IDPF_TXBUF_NULL) {
 		tx_buf = &txq->tx_buf[idpf_tx_buf_next(tx_buf)];
@@ -2981,13 +2990,14 @@ netdev_tx_t idpf_tx_drop_skb(struct idpf_tx_queue *tx_q, struct sk_buff *skb)
  * @tx_q: queue to send buffer on
  * @skb: pointer to the SKB we're sending
  * @off: pointer to the offload struct
+ * @psp: whether @skb is a PSP packet, which can't be timestamped
  *
  * Return: Positive index number on success, negative otherwise.
  */
 static int idpf_tx_tstamp(struct idpf_tx_queue *tx_q, struct sk_buff *skb,
-			  struct idpf_tx_offload_params *off)
+			  struct idpf_tx_offload_params *off, bool psp)
 {
-	int err, idx;
+	int idx;
 
 	/* only timestamp the outbound packet if the user has requested it */
 	if (likely(!(skb_shinfo(skb)->tx_flags & SKBTX_HW_TSTAMP)))
@@ -3007,9 +3017,10 @@ static int idpf_tx_tstamp(struct idpf_tx_queue *tx_q, struct sk_buff *skb,
 	if (off->tx_flags & IDPF_TX_FLAGS_TSO)
 		return -1;
 
-	/* Grab an open timestamp slot */
-	err = idpf_ptp_request_ts(tx_q, skb, &idx);
-	if (err) {
+	/* Grab an open timestamp slot. The context descriptor of a PSP packet
+	 * has its SA index, there is no room for a timestamp one: skipped.
+	 */
+	if (psp || idpf_ptp_request_ts(tx_q, skb, &idx)) {
 		u64_stats_update_begin(&tx_q->stats_sync);
 		u64_stats_inc(&tx_q->q_stats.tstamp_skipped);
 		u64_stats_update_end(&tx_q->stats_sync);
@@ -3039,7 +3050,7 @@ static void idpf_tx_set_tstamp_desc(union idpf_flex_tx_ctx_desc *ctx_desc,
 }
 #else /* CONFIG_PTP_1588_CLOCK */
 static int idpf_tx_tstamp(struct idpf_tx_queue *tx_q, struct sk_buff *skb,
-			  struct idpf_tx_offload_params *off)
+			  struct idpf_tx_offload_params *off, bool psp)
 {
 	return -1;
 }
@@ -3150,8 +3161,9 @@ static netdev_tx_t idpf_tx_splitq_frame(struct sk_buff *skb,
 	/* Check for splitq specific TX resources before idpf_tso(), which
 	 * changes the headers: a packet requeued after NETDEV_TX_BUSY must be
 	 * left untouched.
+	 * A PSP packet always needs a context descriptor for its SA index.
 	 */
-	count += IDPF_TX_DESCS_PER_CACHE_LINE + skb_is_gso(skb);
+	count += IDPF_TX_DESCS_PER_CACHE_LINE + (skb_is_gso(skb) || psp);
 	if (idpf_tx_maybe_stop_splitq(tx_q, count, buf_count)) {
 		idpf_tx_buf_hw_update(tx_q, tx_q->next_to_use, false);
 
@@ -3162,9 +3174,28 @@ static netdev_tx_t idpf_tx_splitq_frame(struct sk_buff *skb,
 	if (unlikely(tso < 0))
 		return idpf_tx_drop_skb(tx_q, skb);
 
-	if (tso) {
+	/* The packet can't be requeued anymore, skb->cb is free. A PSP packet
+	 * holds a count on its TX key from here, before its SA index is
+	 * written below, until idpf_psp_tx_skb_done().
+	 */
+	if (unlikely(!idpf_psp_tx_skb_use(skb, psp)))
+		return idpf_psp_tx_drop_skb(tx_q, skb);
+
+	if (psp) {
+		/* The context descriptor of a PSP packet has its SA index, with
+		 * or without TSO
+		 */
+		ctx_desc = idpf_tx_splitq_get_ctx_desc(tx_q);
+		idpf_psp_tx_ctx_desc(ctx_desc, &tx_params.offload, tso,
+				     psp->saidx);
+	} else if (tso) {
 		/* If tso is needed, set up context desc */
 		ctx_desc = idpf_tx_splitq_get_ctx_desc(tx_q);
+
+		/* The descriptor may be left from a PSP packet: clear its
+		 * parser tag, see idpf_psp_tx_ctx_desc()
+		 */
+		ctx_desc->tso.qw0.flex = 0;
 
 		ctx_desc->tso.qw1.cmd_dtype =
 				cpu_to_le16(IDPF_TX_DESC_DTYPE_FLEX_TSO_CTX |
@@ -3176,13 +3207,15 @@ static netdev_tx_t idpf_tx_splitq_frame(struct sk_buff *skb,
 				cpu_to_le16(tx_params.offload.mss &
 					    IDPF_TXD_FLEX_CTX_MSS_RT_M);
 		ctx_desc->tso.qw0.hdr_len = tx_params.offload.tso_hdr_len;
+	}
 
+	if (tso) {
 		u64_stats_update_begin(&tx_q->stats_sync);
 		u64_stats_inc(&tx_q->q_stats.lso_pkts);
 		u64_stats_update_end(&tx_q->stats_sync);
 	}
 
-	idx = idpf_tx_tstamp(tx_q, skb, &tx_params.offload);
+	idx = idpf_tx_tstamp(tx_q, skb, &tx_params.offload, !!psp);
 	if (idx != -1) {
 		ctx_desc = idpf_tx_splitq_get_ctx_desc(tx_q);
 		idpf_tx_set_tstamp_desc(ctx_desc, idx);
@@ -3207,6 +3240,7 @@ static netdev_tx_t idpf_tx_splitq_frame(struct sk_buff *skb,
 			refillq->next_to_clean = tx_params.prev_refill_ntc;
 
 			tx_q->next_to_use = tx_params.prev_ntu;
+			idpf_psp_tx_skb_done(tx_q, skb);
 			return idpf_tx_drop_skb(tx_q, skb);
 		}
 		tx_params.compl_tag = buf_id;

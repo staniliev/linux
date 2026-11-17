@@ -23,6 +23,64 @@ void idpf_psp_tx_key_unuse(struct idpf_adapter *adapter,
 			   struct idpf_psp_tx_key *key);
 
 /**
+ * idpf_psp_tx_skb_use - Take the count of a packet on its TX key
+ * @skb: the packet, which can't be requeued anymore
+ * @psp: PSP parameters of the packet, NULL if it isn't a PSP packet
+ *
+ * Called before the SA index is written to the TX ring, with bottom halves
+ * (or interrupts) disabled since the TX key was looked up, so that it can't be
+ * freed yet. The count is dropped by idpf_psp_tx_skb_done(), see
+ * idpf_psp_tx_key_unuse().
+ *
+ * The TX key is kept in skb->cb, only for the packets marked decrypted, as
+ * all the packets of PSP sockets are, see psp_skb_get_assoc_rcu(). They are
+ * owned by a socket: sk_validate_xmit_skb() drops the ones without a socket
+ * before they reach the driver. skb->cb of the other packets isn't used: they
+ * may be shared (IFF_TX_SKB_SHARING) and sent again, with skb->cb written by
+ * the stack, while in a TX ring.
+ *
+ * Return: false if the SA index has no user left and may already be deleted
+ * from the SADB: the packet must be dropped. True otherwise.
+ */
+static inline bool idpf_psp_tx_skb_use(struct sk_buff *skb,
+				       const struct idpf_psp_tx *psp)
+{
+	struct idpf_psp_tx_key *key = psp ? psp->key : NULL;
+
+	/* A PSP packet which isn't marked decrypted can't be tracked */
+	if (likely(!skb_is_decrypted(skb)))
+		return !key;
+
+	if (unlikely(key && !refcount_inc_not_zero(&key->tx_users)))
+		return false;
+
+	IDPF_PSP_TX_CB(skb)->key = key;
+
+	return true;
+}
+
+/**
+ * idpf_psp_tx_skb_done - Drop the count of a packet on its TX key
+ * @txq: TX queue of the packet
+ * @skb: the packet, see idpf_psp_tx_skb_use()
+ *
+ * Called once per packet, when its TX buffer is completed or released, or
+ * when the packet is dropped before the device could see its descriptors.
+ */
+static inline void idpf_psp_tx_skb_done(const struct idpf_tx_queue *txq,
+					struct sk_buff *skb)
+{
+	struct idpf_psp_tx_key *key;
+
+	if (likely(!skb_is_decrypted(skb)))
+		return;
+
+	key = IDPF_PSP_TX_CB(skb)->key;
+	if (likely(key))
+		idpf_psp_tx_key_unuse(idpf_netdev_to_adapter(txq->netdev), key);
+}
+
+/**
  * idpf_psp_saidx_ok - Check an SA index returned by the CP
  * @adapter: private data struct
  * @saidx: the SA index
@@ -99,6 +157,12 @@ idpf_psp_tx_prep(const struct idpf_vport *vport, struct idpf_tx_queue *tx_q,
 	return ret;
 }
 
+void idpf_psp_tx_ctx_desc(union idpf_flex_tx_ctx_desc *desc,
+			  const struct idpf_tx_offload_params *off, bool tso,
+			  u32 saidx);
+netdev_tx_t idpf_psp_tx_drop_skb(struct idpf_tx_queue *tx_q,
+				 struct sk_buff *skb);
+
 #else /* !CONFIG_INET_PSP */
 
 static inline void idpf_psp_init(struct idpf_adapter *adapter) { }
@@ -118,6 +182,21 @@ static inline void idpf_queue_psp_work(struct idpf_adapter *adapter) { }
 static inline void idpf_cancel_psp_work(struct idpf_adapter *adapter) { }
 static inline void idpf_psp_quiesce(struct idpf_adapter *adapter) { }
 
+static inline bool idpf_psp_tx_skb_use(struct sk_buff *skb,
+				       const struct idpf_psp_tx *psp)
+{
+	return true;
+}
+
+static inline void idpf_psp_tx_skb_done(const struct idpf_tx_queue *txq,
+					struct sk_buff *skb) { }
+
+static inline netdev_tx_t idpf_psp_tx_drop_skb(struct idpf_tx_queue *tx_q,
+					       struct sk_buff *skb)
+{
+	return idpf_tx_drop_skb(tx_q, skb);
+}
+
 static inline bool idpf_psp_tx_key_in_use(struct sk_buff *skb,
 					  const struct idpf_psp_tx_key *key)
 {
@@ -130,6 +209,11 @@ idpf_psp_tx_prep(const struct idpf_vport *vport, struct idpf_tx_queue *tx_q,
 {
 	return IDPF_PSP_TX_PLAIN;
 }
+
+static inline void
+idpf_psp_tx_ctx_desc(union idpf_flex_tx_ctx_desc *desc,
+		     const struct idpf_tx_offload_params *off, bool tso,
+		     u32 saidx) { }
 
 #endif /* CONFIG_INET_PSP */
 
