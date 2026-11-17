@@ -2899,7 +2899,11 @@ int idpf_tso(struct sk_buff *skb, struct idpf_tx_offload_params *off)
 	shinfo = skb_shinfo(skb);
 
 	ip.hdr = skb_network_header(skb);
-	l4.hdr = skb_transport_header(skb);
+	/* The TCP header of PSP packets follows the UDP and PSP headers */
+	if (skb->encapsulation)
+		l4.hdr = skb_inner_transport_header(skb);
+	else
+		l4.hdr = skb_transport_header(skb);
 
 	/* initialize outer IP header fields */
 	if (ip.v4->version == 4) {
@@ -2909,7 +2913,7 @@ int idpf_tso(struct sk_buff *skb, struct idpf_tx_offload_params *off)
 		ip.v6->payload_len = 0;
 	}
 
-	l4_start = skb_transport_offset(skb);
+	l4_start = l4.hdr - skb->data;
 
 	/* remove payload length from checksum */
 	paylen = skb->len - l4_start;
@@ -3170,6 +3174,21 @@ static netdev_tx_t idpf_tx_splitq_frame(struct sk_buff *skb,
 		return NETDEV_TX_BUSY;
 	}
 
+	if (psp) {
+		if (!idpf_psp_tx_encap(tx_q, skb, psp))
+			return idpf_tx_drop_skb(tx_q, skb);
+
+		/* Once encapsulated, so that the pad is neither in the UDP
+		 * length nor in the region the HW encrypts and authenticates.
+		 * skb_put_padto() frees the packet on failure.
+		 */
+		if (skb_put_padto(skb, tx_q->tx_min_pkt_len)) {
+			idpf_tx_buf_hw_update(tx_q, tx_q->next_to_use, false);
+
+			return NETDEV_TX_OK;
+		}
+	}
+
 	tso = idpf_tso(skb, &tx_params.offload);
 	if (unlikely(tso < 0))
 		return idpf_tx_drop_skb(tx_q, skb);
@@ -3310,15 +3329,7 @@ netdev_tx_t idpf_tx_start(struct sk_buff *skb, struct net_device *netdev)
 
 	tx_q = vport->txqs[skb_get_queue_mapping(skb)];
 
-	/* hardware can't handle really short frames, hardware padding works
-	 * beyond this point
-	 */
-	if (skb_put_padto(skb, tx_q->tx_min_pkt_len)) {
-		idpf_tx_buf_hw_update(tx_q, tx_q->next_to_use, false);
-
-		return NETDEV_TX_OK;
-	}
-
+	/* PSP packets are padded once encapsulated, see idpf_tx_splitq_frame() */
 	switch (idpf_psp_tx_prep(vport, tx_q, skb, &psp)) {
 	case IDPF_PSP_TX_SEND:
 		/* Only on the splitq TX path, see idpf_psp_tx_prep() */
@@ -3332,6 +3343,15 @@ netdev_tx_t idpf_tx_start(struct sk_buff *skb, struct net_device *netdev)
 		return NETDEV_TX_OK;
 	default:
 		break;
+	}
+
+	/* hardware can't handle really short frames, hardware padding works
+	 * beyond this point
+	 */
+	if (skb_put_padto(skb, tx_q->tx_min_pkt_len)) {
+		idpf_tx_buf_hw_update(tx_q, tx_q->next_to_use, false);
+
+		return NETDEV_TX_OK;
 	}
 
 	if (idpf_is_queue_model_split(vport->dflt_qv_rsrc.txq_model))

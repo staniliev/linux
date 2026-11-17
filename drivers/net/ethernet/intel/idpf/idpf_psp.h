@@ -162,6 +162,8 @@ void idpf_psp_tx_ctx_desc(union idpf_flex_tx_ctx_desc *desc,
 			  u32 saidx);
 netdev_tx_t idpf_psp_tx_drop_skb(struct idpf_tx_queue *tx_q,
 				 struct sk_buff *skb);
+bool idpf_psp_tx_encap(struct idpf_tx_queue *tx_q, struct sk_buff *skb,
+		       const struct idpf_psp_tx *psp);
 
 #else /* !CONFIG_INET_PSP */
 
@@ -214,6 +216,13 @@ static inline void
 idpf_psp_tx_ctx_desc(union idpf_flex_tx_ctx_desc *desc,
 		     const struct idpf_tx_offload_params *off, bool tso,
 		     u32 saidx) { }
+
+static inline bool idpf_psp_tx_encap(struct idpf_tx_queue *tx_q,
+				     struct sk_buff *skb,
+				     const struct idpf_psp_tx *psp)
+{
+	return false;
+}
 
 #endif /* CONFIG_INET_PSP */
 
