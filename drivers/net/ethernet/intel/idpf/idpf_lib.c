@@ -1985,17 +1985,16 @@ free_vport:
 }
 
 /**
- * idpf_addr_sync - Callback for dev_(mc|uc)_sync to add address
+ * idpf_addr_sync - Callback for __hw_addr_sync_dev() to add an address
  * @netdev: the netdevice
  * @addr: address to add
  *
- * Called by __dev_(mc|uc)_sync when an address needs to be added. We call
- * __dev_(uc|mc)_sync from .set_rx_mode. Kernel takes addr_list_lock spinlock
- * meaning we cannot sleep in this context. Due to this, we have to add the
- * filter and send the virtchnl message asynchronously without waiting for the
- * response from the other side. We won't know whether or not the operation
- * actually succeeded until we get the message back.  Returns 0 on success,
- * negative on failure.
+ * Called by __hw_addr_sync_dev() from idpf_set_rx_mode() when an address needs
+ * to be added. The filter is added and the virtchnl message is sent
+ * asynchronously, without waiting for the response from the other side: we
+ * won't know whether the operation succeeded until we get the message back.
+ *
+ * Return: 0 on success, negative on failure.
  */
 static int idpf_addr_sync(struct net_device *netdev, const u8 *addr)
 {
@@ -2005,17 +2004,16 @@ static int idpf_addr_sync(struct net_device *netdev, const u8 *addr)
 }
 
 /**
- * idpf_addr_unsync - Callback for dev_(mc|uc)_sync to remove address
+ * idpf_addr_unsync - Callback for __hw_addr_sync_dev() to remove an address
  * @netdev: the netdevice
- * @addr: address to add
+ * @addr: address to remove
  *
- * Called by __dev_(mc|uc)_sync when an address needs to be added. We call
- * __dev_(uc|mc)_sync from .set_rx_mode. Kernel takes addr_list_lock spinlock
- * meaning we cannot sleep in this context. Due to this we have to delete the
- * filter and send the virtchnl message asynchronously without waiting for the
- * return from the other side.  We won't know whether or not the operation
- * actually succeeded until we get the message back. Returns 0 on success,
- * negative on failure.
+ * Called by __hw_addr_sync_dev() from idpf_set_rx_mode() when an address needs
+ * to be removed. The filter is deleted and the virtchnl message is sent
+ * asynchronously, without waiting for the response from the other side: we
+ * won't know whether the operation succeeded until we get the message back.
+ *
+ * Return: 0.
  */
 static int idpf_addr_unsync(struct net_device *netdev, const u8 *addr)
 {
@@ -2037,11 +2035,18 @@ static int idpf_addr_unsync(struct net_device *netdev, const u8 *addr)
 /**
  * idpf_set_rx_mode - NDO callback to set the netdev filters
  * @netdev: network interface device structure
+ * @uc: snapshot of the unicast address list
+ * @mc: snapshot of the multicast address list
  *
- * Stack takes addr_list_lock spinlock before calling our .set_rx_mode.  We
- * cannot sleep in this context.
+ * Called by the core in process context, from a work or from
+ * netif_rx_mode_sync(). The MAC filter and promiscuous mode requests are still
+ * sent asynchronously.
+ *
+ * Return: 0, the errors are only logged.
  */
-static void idpf_set_rx_mode(struct net_device *netdev)
+static int idpf_set_rx_mode(struct net_device *netdev,
+			    struct netdev_hw_addr_list *uc,
+			    struct netdev_hw_addr_list *mc)
 {
 	struct idpf_netdev_priv *np = netdev_priv(netdev);
 	struct idpf_vport_user_config_data *config_data;
@@ -2054,12 +2059,12 @@ static void idpf_set_rx_mode(struct net_device *netdev)
 	dev = &adapter->pdev->dev;
 
 	if (idpf_is_cap_ena(adapter, IDPF_OTHER_CAPS, VIRTCHNL2_CAP_MACFILTER)) {
-		__dev_uc_sync(netdev, idpf_addr_sync, idpf_addr_unsync);
-		__dev_mc_sync(netdev, idpf_addr_sync, idpf_addr_unsync);
+		__hw_addr_sync_dev(uc, netdev, idpf_addr_sync, idpf_addr_unsync);
+		__hw_addr_sync_dev(mc, netdev, idpf_addr_sync, idpf_addr_unsync);
 	}
 
 	if (!idpf_is_cap_ena(adapter, IDPF_OTHER_CAPS, VIRTCHNL2_CAP_PROMISC))
-		return;
+		return 0;
 
 	config_data = &adapter->vport_config[np->vport_idx]->user_config;
 	/* IFF_PROMISC enables both unicast and multicast promiscuous,
@@ -2096,11 +2101,13 @@ static void idpf_set_rx_mode(struct net_device *netdev)
 	}
 
 	if (!changed)
-		return;
+		return 0;
 
 	err = idpf_set_promiscuous(adapter, config_data, np->vport_id);
 	if (err)
 		dev_err(dev, "Failed to set promiscuous mode: %d\n", err);
+
+	return 0;
 }
 
 /**
@@ -2495,7 +2502,7 @@ static const struct net_device_ops idpf_netdev_ops = {
 	.ndo_stop = idpf_stop,
 	.ndo_start_xmit = idpf_tx_start,
 	.ndo_features_check = idpf_features_check,
-	.ndo_set_rx_mode = idpf_set_rx_mode,
+	.ndo_set_rx_mode_async = idpf_set_rx_mode,
 	.ndo_validate_addr = eth_validate_addr,
 	.ndo_set_mac_address = idpf_set_mac,
 	.ndo_change_mtu = idpf_change_mtu,
