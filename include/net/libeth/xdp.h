@@ -1823,6 +1823,7 @@ void __libeth_xdp_set_features(struct net_device *dev,
 			       u32 zc_segs,
 			       const struct xsk_tx_metadata_ops *tmo);
 void libeth_xdp_set_redirect(struct net_device *dev, bool enable);
+void libeth_xdp_set_redirect_locked(struct net_device *dev, bool enable);
 
 /**
  * libeth_xdp_set_features - set XDP features for netdev

@@ -425,6 +425,23 @@ void libeth_xdp_set_redirect(struct net_device *dev, bool enable)
 }
 EXPORT_SYMBOL_GPL(libeth_xdp_set_redirect);
 
+/**
+ * libeth_xdp_set_redirect_locked - toggle the XDP redirect feature
+ * @dev: &net_device to configure
+ * @enable: whether XDP is enabled
+ *
+ * Same as libeth_xdp_set_redirect(), for the callers which hold the netdev
+ * instance lock, e.g. .ndo_bpf() of an "ops locked" driver.
+ */
+void libeth_xdp_set_redirect_locked(struct net_device *dev, bool enable)
+{
+	if (enable)
+		xdp_features_set_redirect_target_locked(dev, true);
+	else
+		xdp_features_clear_redirect_target_locked(dev);
+}
+EXPORT_SYMBOL_GPL(libeth_xdp_set_redirect_locked);
+
 /* Module */
 
 static const struct libeth_xdp_ops xdp_ops __initconst = {
