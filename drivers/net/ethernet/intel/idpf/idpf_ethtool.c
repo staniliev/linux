@@ -1796,6 +1796,16 @@ static const struct ethtool_ops idpf_ethtool_ops = {
 	.supported_coalesce_params = ETHTOOL_COALESCE_USECS |
 				     ETHTOOL_COALESCE_USE_ADAPTIVE,
 	.supported_ring_params	= ETHTOOL_RING_USE_TCP_DATA_SPLIT,
+	/* The ops run with the netdev instance lock held. Some also need RTNL:
+	 * - the channels and rings changes: the soft reset they trigger
+	 *   changes IDPF_VPORT_UP, see idpf_vport_stop(), and sets the number
+	 *   of real queues;
+	 * - the link state: ethtool_op_get_link() syncs the link watch, which
+	 *   calls the netdev notifiers.
+	 */
+	.op_needs_rtnl		= ETHTOOL_OP_NEEDS_RTNL_SCHANNELS |
+				  ETHTOOL_OP_NEEDS_RTNL_SRINGPARAM |
+				  ETHTOOL_OP_NEEDS_RTNL_GLINK,
 	.get_msglevel		= idpf_get_msglevel,
 	.set_msglevel		= idpf_set_msglevel,
 	.get_link		= ethtool_op_get_link,

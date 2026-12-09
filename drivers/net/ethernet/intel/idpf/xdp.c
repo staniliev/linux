@@ -494,7 +494,8 @@ static int idpf_xdp_setup_prog(struct idpf_vport *vport,
 	if (old)
 		bpf_prog_put(old);
 
-	libeth_xdp_set_redirect(vport->netdev, vport->xdp_prog);
+	/* .ndo_bpf() runs with the netdev instance lock held */
+	libeth_xdp_set_redirect_locked(vport->netdev, vport->xdp_prog);
 
 	return ret;
 }

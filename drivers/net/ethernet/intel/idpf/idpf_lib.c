@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Copyright (C) 2023 Intel Corporation */
 
+#include <net/netdev_lock.h>
+
 #include "idpf.h"
 #include "idpf_virtchnl.h"
 #include "idpf_ptp.h"
@@ -603,9 +605,16 @@ static void idpf_detach_and_close(struct idpf_adapter *adapter)
 		if (!netif_device_present(netdev))
 			continue;
 
-		/* Hold RTNL to protect racing with callbacks */
+		/* Hold RTNL to protect racing with callbacks. The ethtool ops
+		 * which don't need RTNL only hold the netdev instance lock:
+		 * detach with it held, so that an op which saw the netdev
+		 * present completes before the vports are freed, and the next
+		 * ones fail with -ENODEV. dev_close() takes it itself.
+		 */
 		rtnl_lock();
+		netdev_lock(netdev);
 		netif_device_detach(netdev);
+		netdev_unlock(netdev);
 		if (netif_running(netdev)) {
 			set_bit(IDPF_VPORT_UP_REQUESTED,
 				adapter->vport_config[i]->flags);
@@ -729,6 +738,14 @@ static int idpf_cfg_netdev(struct idpf_vport *vport)
 	/* assign netdev_ops */
 	netdev->netdev_ops = &idpf_netdev_ops;
 
+	/* Have the core call the netdev and ethtool ops with the netdev
+	 * instance lock held. PSP core requires it of the drivers which
+	 * install TX keys in the device: it takes the instance lock to wait
+	 * for the TX descriptors that may use a TX key before the key is
+	 * deleted.
+	 */
+	netdev->request_ops_lock = true;
+
 	/* setup watchdog timeout value to be 5 second */
 	netdev->watchdog_timeo = 5 * HZ;
 
@@ -827,7 +844,7 @@ static void idpf_remove_features(struct idpf_vport *vport)
 /**
  * idpf_vport_stop - Disable a vport
  * @vport: vport to disable
- * @rtnl: whether to take RTNL lock
+ * @rtnl: whether to take RTNL lock and the netdev instance lock
  */
 static void idpf_vport_stop(struct idpf_vport *vport, bool rtnl)
 {
@@ -837,11 +854,16 @@ static void idpf_vport_stop(struct idpf_vport *vport, bool rtnl)
 	struct idpf_queue_id_reg_info *chunks;
 	u32 vport_id = vport->vport_id;
 
-	if (rtnl)
+	if (rtnl) {
 		rtnl_lock();
+		netdev_lock(vport->netdev);
+	}
 
-	/* IDPF_VPORT_UP should only be changed under RTNL */
+	/* IDPF_VPORT_UP should only be changed under RTNL and the netdev
+	 * instance lock, which also protects the NAPI and queue state
+	 */
 	ASSERT_RTNL();
+	netdev_assert_locked(vport->netdev);
 	if (!test_bit(IDPF_VPORT_UP, np->state))
 		goto unlock;
 
@@ -872,8 +894,10 @@ static void idpf_vport_stop(struct idpf_vport *vport, bool rtnl)
 	clear_bit(IDPF_VPORT_UP, np->state);
 
 unlock:
-	if (rtnl)
+	if (rtnl) {
+		netdev_unlock(vport->netdev);
 		rtnl_unlock();
+	}
 }
 
 /**
@@ -1336,7 +1360,7 @@ static void idpf_rx_init_buf_tail(struct idpf_q_vec_rsrc *rsrc)
 /**
  * idpf_vport_open - Bring up a vport
  * @vport: vport to bring up
- * @rtnl: whether to take RTNL lock
+ * @rtnl: whether to take RTNL lock and the netdev instance lock
  */
 static int idpf_vport_open(struct idpf_vport *vport, bool rtnl)
 {
@@ -1352,8 +1376,13 @@ static int idpf_vport_open(struct idpf_vport *vport, bool rtnl)
 	if (test_bit(IDPF_VPORT_UP, np->state))
 		return -EBUSY;
 
-	if (rtnl)
+	if (rtnl) {
 		rtnl_lock();
+		netdev_lock(vport->netdev);
+	}
+
+	/* The NAPI and queue state is protected by the instance lock */
+	netdev_assert_locked(vport->netdev);
 
 	/* we do not allow interface up just yet */
 	netif_carrier_off(vport->netdev);
@@ -1461,8 +1490,10 @@ static int idpf_vport_open(struct idpf_vport *vport, bool rtnl)
 	idpf_ptp_tx_tstamp_start(vport);
 	idpf_up_complete(vport);
 
-	if (rtnl)
+	if (rtnl) {
+		netdev_unlock(vport->netdev);
 		rtnl_unlock();
+	}
 
 	return 0;
 
@@ -1482,8 +1513,10 @@ intr_rel:
 	idpf_vport_intr_rel(rsrc, &adapter->irq);
 
 err_rtnl_unlock:
-	if (rtnl)
+	if (rtnl) {
+		netdev_unlock(vport->netdev);
 		rtnl_unlock();
+	}
 
 	return err;
 }

@@ -1244,7 +1244,7 @@ config:
 		return err;
 	}
 
-	napi_enable(&q_vector->napi);
+	napi_enable_locked(&q_vector->napi);
 	idpf_qvec_ena_irq(q_vector);
 
 	netif_start_subqueue(vport->netdev, qid);
@@ -1262,7 +1262,7 @@ static int idpf_qp_disable(const struct idpf_vport *vport,
 	netif_stop_subqueue(vport->netdev, qid);
 
 	writel(0, q_vector->intr_reg.dyn_ctl);
-	napi_disable(&q_vector->napi);
+	napi_disable_locked(&q_vector->napi);
 
 	err = idpf_send_disable_queue_set_msg(qs);
 	if (err) {
@@ -4073,9 +4073,9 @@ static irqreturn_t idpf_vport_intr_clean_queues(int __always_unused irq,
 static void idpf_vport_intr_napi_del_all(struct idpf_q_vec_rsrc *rsrc)
 {
 	for (u16 v_idx = 0; v_idx < rsrc->num_q_vectors; v_idx++)
-		__netif_napi_del(&rsrc->q_vectors[v_idx].napi);
+		__netif_napi_del_locked(&rsrc->q_vectors[v_idx].napi);
 
-	/* Observe an RCU grace period after __netif_napi_del() calls. */
+	/* Observe an RCU grace period after __netif_napi_del_locked() calls. */
 	synchronize_net();
 }
 
@@ -4086,7 +4086,7 @@ static void idpf_vport_intr_napi_del_all(struct idpf_q_vec_rsrc *rsrc)
 static void idpf_vport_intr_napi_dis_all(struct idpf_q_vec_rsrc *rsrc)
 {
 	for (u16 v_idx = 0; v_idx < rsrc->num_q_vectors; v_idx++)
-		napi_disable(&rsrc->q_vectors[v_idx].napi);
+		napi_disable_locked(&rsrc->q_vectors[v_idx].napi);
 }
 
 /**
@@ -4544,7 +4544,7 @@ static void idpf_vport_intr_napi_ena_all(struct idpf_q_vec_rsrc *rsrc)
 	for (u16 q_idx = 0; q_idx < rsrc->num_q_vectors; q_idx++) {
 		struct idpf_q_vector *q_vector = &rsrc->q_vectors[q_idx];
 
-		napi_enable(&q_vector->napi);
+		napi_enable_locked(&q_vector->napi);
 	}
 }
 
@@ -4827,9 +4827,9 @@ static void idpf_vport_intr_napi_add_all(struct idpf_vport *vport,
 	for (u16 v_idx = 0; v_idx < rsrc->num_q_vectors; v_idx++) {
 		struct idpf_q_vector *q_vector = &rsrc->q_vectors[v_idx];
 
-		netif_napi_add_config(vport->netdev, &q_vector->napi,
-				      napi_poll, v_idx);
-		netif_napi_set_irq(&q_vector->napi, q_vector->irq.virq);
+		netif_napi_add_config_locked(vport->netdev, &q_vector->napi,
+					     napi_poll, v_idx);
+		netif_napi_set_irq_locked(&q_vector->napi, q_vector->irq.virq);
 	}
 }
 
